@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.log
+prof.txt
+d2h.txt
+sparse.cfg
