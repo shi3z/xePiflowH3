@@ -4,3 +4,5 @@ __pycache__/
 prof.txt
 d2h.txt
 sparse.cfg
+xfa/*
+!xfa/*.cpp
