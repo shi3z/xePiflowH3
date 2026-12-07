@@ -365,6 +365,120 @@ struct FAI {
   }
 };
 
+// Fully INT8 attention: QK s8xs8->s32, PV u8(P, scale 255, dithered rounding) x s8(V, static per-head per-dim scale) -> s32. 32-key blocks.
+// Online softmax with LAZY rescale: m (and the s32 O accumulators) are only touched when some row's max grows; p <= 1 always, so P*255 fits u8.
+//  K8p [h][kb32][t=2][s=4][dw=8][n=16]   V8p [h][kb32][dn=8][kq=8][n=16]: dword = 4 consecutive keys (32kb+4kq..) of dim 16dn+n   sv [h][128]
+static inline simd<float, 8> rowmax8(simd<float, 128> x) {
+  simd<float, 64> f1 = max(simd<float, 64>(x.template bit_cast_view<float, 8, 16>().template select<8, 1, 8, 1>(0, 0)), simd<float, 64>(x.template bit_cast_view<float, 8, 16>().template select<8, 1, 8, 1>(0, 8)));
+  simd<float, 32> f2 = max(simd<float, 32>(f1.template bit_cast_view<float, 8, 8>().template select<8, 1, 4, 1>(0, 0)), simd<float, 32>(f1.template bit_cast_view<float, 8, 8>().template select<8, 1, 4, 1>(0, 4)));
+  simd<float, 16> f3 = max(simd<float, 16>(f2.template bit_cast_view<float, 8, 4>().template select<8, 1, 2, 1>(0, 0)), simd<float, 16>(f2.template bit_cast_view<float, 8, 4>().template select<8, 1, 2, 1>(0, 2)));
+  return max(simd<float, 8>(f3.template bit_cast_view<float, 8, 2>().template select<8, 1, 1, 1>(0, 0)), simd<float, 8>(f3.template bit_cast_view<float, 8, 2>().template select<8, 1, 1, 1>(0, 1)));
+}
+static inline simd<float, 8> rowsum8(simd<float, 128> x) {
+  simd<float, 64> f1 = simd<float, 64>(x.template bit_cast_view<float, 8, 16>().template select<8, 1, 8, 1>(0, 0)) + simd<float, 64>(x.template bit_cast_view<float, 8, 16>().template select<8, 1, 8, 1>(0, 8));
+  simd<float, 32> f2 = simd<float, 32>(f1.template bit_cast_view<float, 8, 8>().template select<8, 1, 4, 1>(0, 0)) + simd<float, 32>(f1.template bit_cast_view<float, 8, 8>().template select<8, 1, 4, 1>(0, 4));
+  simd<float, 16> f3 = simd<float, 16>(f2.template bit_cast_view<float, 8, 4>().template select<8, 1, 2, 1>(0, 0)) + simd<float, 16>(f2.template bit_cast_view<float, 8, 4>().template select<8, 1, 2, 1>(0, 2));
+  return simd<float, 8>(f3.template bit_cast_view<float, 8, 2>().template select<8, 1, 1, 1>(0, 0)) + simd<float, 8>(f3.template bit_cast_view<float, 8, 2>().template select<8, 1, 1, 1>(0, 1));
+}
+template <int G, int NB>
+struct FAJ {
+  const int32_t *Q8p, *K8p, *V8p; const float *sq, *sk, *sv; float *O; int L; int qz;
+  inline simd<int32_t, 128> ld(const int32_t *kp, const int32_t *vp, int kb, int i) const {   // i in [0,16): 8 K tiles (t*4+s), 8 V tiles (dn)
+    return i < 8 ? block_load<int32_t, 128>(kp + size_t(kb * 8 + i) * 128) : block_load<int32_t, 128>(vp + size_t(kb * 8 + (i - 8)) * 128);
+  }
+  void operator()(id<1> id) const SYCL_ESIMD_KERNEL {
+    const int NQT = L / (8 * G); const int h = int(id[0]) / NQT; const int qt = int(id[0]) % NQT;
+    const int32_t *qp = Q8p + (size_t(h) * (L / 8) + size_t(qt) * G) * 4 * 64;
+    const int32_t *kp = K8p + size_t(h) * (L / 32) * 8 * 128;
+    const int32_t *vp = V8p + size_t(h) * (L / 32) * 8 * 128;
+    const float *skp = sk + size_t(h) * L;
+    simd<float, 8> sqr[G]; simd<float, 8> m[G]; simd<float, 128> l[G]; simd<int32_t, 128> Oacc[G][8];
+#ifdef QRES
+    simd<int32_t, 64> qres[G][4];
+#pragma unroll
+    for (int g = 0; g < G; g++)
+#pragma unroll
+      for (int s = 0; s < 4; s++) qres[g][s] = block_load<int32_t, 64>(qp + (g * 4 + s) * 64);
+#endif
+    simd<float, 128> dith; { simd<float, 128> idx; for (int i = 0; i < 128; i++) idx[i] = float(i); dith = idx * 0.6180339887f; dith = dith - convert<float>(convert<int32_t>(dith)); }
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+      sqr[g] = block_load<float, 8>(sq + size_t(h) * L + size_t(qt * G + g) * 8); m[g] = -INFINITY; l[g] = 0.f;
+#pragma unroll
+      for (int dn = 0; dn < 8; dn++) Oacc[g][dn] = 0;
+    }
+    const int nkb = L / 32;
+    simd<int32_t, 128> ring[NB];
+#pragma unroll
+    for (int i = 0; i < NB - 1; i++) ring[i] = ld(kp, vp, 0, i);
+    for (int kb = 0; kb < nkb; kb++) {
+      simd<int32_t, 128> S[G][2]; simd<int32_t, 64> pa[G];
+#pragma unroll
+      for (int g = 0; g < G; g++) { S[g][0] = 0; S[g][1] = 0; }
+      simd<float, 16> sk0 = block_load<float, 16>(skp + kb * 32), sk1 = block_load<float, 16>(skp + kb * 32 + 16);
+      const float dk = float(kb) * 0.381966011f;
+#pragma unroll
+      for (int i = 0; i < 16; i++) {
+        { const int j = i + NB - 1; const int kbj = (j >= 16) ? (kb + 1 < nkb ? kb + 1 : kb) : kb; ring[j % NB] = ld(kp, vp, kbj, j & 15); }
+        if (i < 8) {
+          const int t = i >> 2, s = i & 3;
+#pragma unroll
+          for (int g = 0; g < G; g++) {
+#ifdef QRES
+            S[g][t] = xmx::dpas<8, 8, int32_t, int32_t, int32_t, int32_t, PT::s8, PT::s8>(S[g][t], ring[i % NB], qres[g][s]);
+#else
+            simd<int32_t, 64> a = block_load<int32_t, 64>(qp + (g * 4 + s) * 64 + kb * qz);
+            S[g][t] = xmx::dpas<8, 8, int32_t, int32_t, int32_t, int32_t, PT::s8, PT::s8>(S[g][t], ring[i % NB], a);
+#endif
+          }
+        } else {
+          if (i == 8) {
+#pragma unroll
+            for (int g = 0; g < G; g++) {
+              simd<float, 128> srow = sqr[g].template replicate_vs_w_hs<8, 1, 16, 0>(0);
+              simd<float, 128> f0 = convert<float>(S[g][0]) * srow * sk0.template replicate<8>();
+              simd<float, 128> f1 = convert<float>(S[g][1]) * srow * sk1.template replicate<8>();
+              simd<float, 8> mn = max(m[g], max(rowmax8(f0), rowmax8(f1)));
+              if ((mn > m[g]).any()) {                       // rare: a row max grew -> rescale l and the s32 accumulators
+                simd<float, 128> ab = exp2(m[g] - mn).template replicate_vs_w_hs<8, 1, 16, 0>(0);
+                l[g] = l[g] * ab;
+#pragma unroll
+                for (int dn = 0; dn < 8; dn++) Oacc[g][dn] = convert<int32_t>(convert<float>(Oacc[g][dn]) * ab);
+                m[g] = mn;
+              }
+              simd<float, 128> mb = m[g].template replicate_vs_w_hs<8, 1, 16, 0>(0);
+              simd<float, 128> p0 = exp2(f0 - mb), p1 = exp2(f1 - mb);
+              l[g] += p0 + p1;
+              simd<float, 128> dd = dith + dk; dd = dd - convert<float>(convert<int32_t>(dd));
+              simd<uint8_t, 128> u0 = convert<uint8_t>(p0 * 255.f - 0.5f + dd), u1 = convert<uint8_t>(p1 * 255.f - 0.5f + dd);
+              simd<uint8_t, 256> pb;
+              auto v2 = pb.template bit_cast_view<uint8_t, 8, 32>();
+              v2.template select<8, 1, 16, 1>(0, 0) = u0.template bit_cast_view<uint8_t, 8, 16>();
+              v2.template select<8, 1, 16, 1>(0, 16) = u1.template bit_cast_view<uint8_t, 8, 16>();
+              pa[g] = pb.template bit_cast_view<int32_t>();
+            }
+          }
+          const int dn = i - 8;
+#pragma unroll
+          for (int g = 0; g < G; g++) Oacc[g][dn] = xmx::dpas<8, 8, int32_t, int32_t, int32_t, int32_t, PT::s8, PT::u8>(Oacc[g][dn], ring[i % NB], pa[g]);
+        }
+      }
+    }
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+      simd<float, 128> ib = (1.0f / (rowsum8(l[g]) * 255.f)).template replicate_vs_w_hs<8, 1, 16, 0>(0);
+      const size_t row0 = size_t(h) * L + size_t(qt * G + g) * 8;
+#pragma unroll
+      for (int dn = 0; dn < 8; dn++) {
+        simd<float, 16> svv = block_load<float, 16>(sv + h * D + dn * 16);
+        simd<float, 128> o = convert<float>(Oacc[g][dn]) * ib * svv.template replicate<8>();
+#pragma unroll
+        for (int r = 0; r < 8; r++) block_store<float, 16>(O + (row0 + r) * D + dn * 16, o.template select<16, 1>(r * 16));
+      }
+    }
+  }
+};
+
 static uint16_t f2b(float f) { uint32_t u; memcpy(&u, &f, 4); return uint16_t((u + 0x7fff + ((u >> 16) & 1)) >> 16); }
 static float b2f(uint16_t b) { uint32_t u = uint32_t(b) << 16; float f; memcpy(&f, &u, 4); return f; }
 
@@ -390,8 +504,8 @@ int main(int argc, char **argv) {
   float *dO = malloc_device<float>(N, q);
   q.memcpy(dQ, Qp.data(), N * 2); q.memcpy(dK, Kp.data(), N * 2); q.memcpy(dV, Vp.data(), N * 2); q.wait();
   float c = 1.0f / sqrtf(float(D)) * 1.4426950408889634f;
-  int32_t *dQ8 = nullptr, *dK8 = nullptr; float *dsq = nullptr, *dsk = nullptr;
-  if (getenv("I8")) {
+  int32_t *dQ8 = nullptr, *dK8 = nullptr, *dV8 = nullptr; float *dsv = nullptr; float *dsq = nullptr, *dsk = nullptr;
+  if (getenv("I8") || getenv("J8")) {
     std::vector<int8_t> Q8(N), K8(N); std::vector<float> sqv(size_t(H) * L), skv(size_t(H) * L);
     auto quant = [&](std::vector<uint16_t> &x, std::vector<int8_t> &o, std::vector<float> &sc, float mul) {
       for (int h = 0; h < H; h++) for (int r = 0; r < L; r++) { float mx = 0; for (int d = 0; d < D; d++) mx = std::max(mx, std::fabs(b2f(x[(size_t(h) * L + r) * D + d])));
@@ -406,6 +520,16 @@ int main(int argc, char **argv) {
       for (int kb = 0; kb < L / 16; kb++) for (int s = 0; s < 4; s++) for (int dw = 0; dw < 8; dw++) for (int n = 0; n < 16; n++)
         K8p[((size_t(h) * (L / 16) + kb) * 4 + s) * 128 + dw * 16 + n] = pk(K8, h, kb * 16 + n, 32 * s + 4 * dw);
     }
+    if (getenv("J8")) {   // kb32 K layout, V int8
+      for (int h = 0; h < H; h++) for (int kb = 0; kb < L / 32; kb++) for (int t = 0; t < 2; t++) for (int s2 = 0; s2 < 4; s2++) for (int dw = 0; dw < 8; dw++) for (int n = 0; n < 16; n++)
+        K8p[((size_t(h) * (L / 32) + kb) * 8 + t * 4 + s2) * 128 + dw * 16 + n] = pk(K8, h, kb * 32 + 16 * t + n, 32 * s2 + 4 * dw);
+      std::vector<float> svv(size_t(H) * D); std::vector<uint32_t> V8p(N / 4);
+      for (int h = 0; h < H; h++) { for (int d = 0; d < D; d++) { float mx = 0; for (int r = 0; r < L; r++) mx = std::max(mx, std::fabs(b2f(V[(size_t(h) * L + r) * D + d]))); svv[size_t(h) * D + d] = mx / 127.f; }
+        for (int kb = 0; kb < L / 32; kb++) for (int dn = 0; dn < 8; dn++) for (int kq = 0; kq < 8; kq++) for (int n = 0; n < 16; n++) { uint32_t w = 0;
+          for (int e = 0; e < 4; e++) { float x = b2f(V[(size_t(h) * L + kb * 32 + 4 * kq + e) * D + dn * 16 + n]) / svv[size_t(h) * D + dn * 16 + n]; w |= uint32_t(uint8_t(int8_t(std::lrintf(x)))) << (8 * e); }
+          V8p[((size_t(h) * (L / 32) + kb) * 8 + dn) * 128 + kq * 16 + n] = w; } }
+      dV8 = malloc_device<int32_t>(N / 4, q); dsv = malloc_device<float>(svv.size(), q); q.memcpy(dV8, V8p.data(), N); q.memcpy(dsv, svv.data(), svv.size() * 4);
+    }
     dQ8 = malloc_device<int32_t>(N / 4, q); dK8 = malloc_device<int32_t>(N / 4, q); dsq = malloc_device<float>(size_t(H) * L, q); dsk = malloc_device<float>(size_t(H) * L, q);
     q.memcpy(dQ8, Q8p.data(), N); q.memcpy(dK8, K8p.data(), N); q.memcpy(dsq, sqv.data(), sqv.size() * 4); q.memcpy(dsk, skv.data(), skv.size() * 4); q.wait();
   }
@@ -418,11 +542,14 @@ int main(int argc, char **argv) {
 #else
 #define PP
 #endif
-      if (getenv("I8")) {
-        if (G == 2 && NBv == 2) cgh.parallel_for(range<1>(threads), PP FAI<2, 2>{dQ8, dK8, dV, dsq, dsk, dO, L});
-        else if (G == 2 && NBv == 4) cgh.parallel_for(range<1>(threads), PP FAI<2, 4>{dQ8, dK8, dV, dsq, dsk, dO, L});
-        else if (G == 1 && NBv == 4) cgh.parallel_for(range<1>(threads), PP FAI<1, 4>{dQ8, dK8, dV, dsq, dsk, dO, L});
-        else cgh.parallel_for(range<1>(threads), PP FAI<1, 2>{dQ8, dK8, dV, dsq, dsk, dO, L});
+      if (getenv("J8")) {
+#define FJ(GG,NN) if (G == GG && NBv == NN) { cgh.parallel_for(range<1>(threads), PP FAJ<GG, NN>{dQ8, dK8, dV8, dsq, dsk, dsv, dO, L, 0}); } else
+        FJ(1,2) FJ(1,4) FJ(2,2) FJ(2,4) FJ(2,8)
+        cgh.parallel_for(range<1>(threads), PP FAJ<1, 8>{dQ8, dK8, dV8, dsq, dsk, dsv, dO, L, 0});
+      } else if (getenv("I8")) {
+#define FI(GG,NN) if (G == GG && NBv == NN) { cgh.parallel_for(range<1>(threads), PP FAI<GG, NN>{dQ8, dK8, dV, dsq, dsk, dO, L}); } else
+        FI(1,2) FI(1,3) FI(1,4) FI(1,6) FI(2,2) FI(2,3) FI(2,4) FI(2,6) FI(4,2) FI(4,3)
+        cgh.parallel_for(range<1>(threads), PP FAI<1, 2>{dQ8, dK8, dV, dsq, dsk, dO, L});
       } else if (getenv("Q16")) {
         if (G == 1 && NBv == 8) cgh.parallel_for(range<1>(threads), PP FAQ<1, 8>{dQ, dK, dV, dO, L, c, 0});
         else if (G == 2 && NBv == 2) cgh.parallel_for(range<1>(threads), PP FAQ<2, 2>{dQ, dK, dV, dO, L, c, 0});
