@@ -4,6 +4,7 @@ if os.environ.get("SPARSE_ATTN", "0") == "1":
     import logging, comfy.ops
     from sparse_attn import sparse_sdpa
     from spark_attn import spark_sdpa
+    from int8_attn_emu import int8_attn
     import comfy.ldm.minimax.model as mm
     CFG = os.path.join(os.environ.get("XEPI_ROOT", "/data/xepiflow"), "sparse.cfg")   # json, re-read on change: {"B":1024,"kk":3,"dense_blocks":[0,1],"sparse_steps":[0,1],"nblk":50,"nsteps":2,"off":false}
     st = {"mtime": 0, "cfg": {}, "blk": -1, "calls": 0, "v0": None}
@@ -30,6 +31,8 @@ if os.environ.get("SPARSE_ATTN", "0") == "1":
             c = cfg(); n = st["calls"]; st["calls"] += 1
             step = (n // c.get("nblk", 50)) % c.get("nsteps", 2)
             if (not c.get("off") and st["blk"] not in c.get("dense_blocks", [0, 1]) and step in c.get("sparse_steps", [0, 1])):
+                if c.get("mode") == "int8emu":
+                    return int8_attn(q, k, v, pv8=c.get("pv8", True))
                 if c.get("mode") == "spark":
                     v0 = st["v0"] if st["v0"] is not None else c.get("v0", 506)
                     return spark_sdpa(q, k, v, v0, c.get("rho", 0.2), dense_sdpa=_orig_sdpa, use_reblock=c.get("reblock", True))

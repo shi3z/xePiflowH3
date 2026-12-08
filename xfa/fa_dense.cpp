@@ -18,11 +18,14 @@ namespace xmx = sycl::ext::intel::esimd::xmx;
 using PT = xmx::dpas_argument_type;
 using bf16 = sycl::ext::oneapi::bfloat16;
 constexpr int D = 128;
+#ifndef LWG
+#define LWG 8
+#endif
 
 template <int G>
 struct FA {
   const int32_t *Qp, *Kp, *Vp; float *O; int L; float c;
-  void operator()(id<1> id) const SYCL_ESIMD_KERNEL {
+  void operator()(nd_item<1> nit) const SYCL_ESIMD_KERNEL { const id<1> id(nit.get_global_id(0));
     const int NQT = L / (8 * G); const int h = int(id[0]) / NQT; const int qt = int(id[0]) % NQT;
     const int32_t *qp = Qp + (size_t(h) * (L / 8) + size_t(qt) * G) * 8 * 64;
     const int32_t *kp = Kp + size_t(h) * (L / 32) * 2 * 8 * 128;
@@ -128,7 +131,7 @@ struct FAP {
     if (i < 16) { const int s = i >> 1, t = i & 1; return block_load<int32_t, 128>(kp + size_t((kb * 2 + t) * 8 + s) * 128); }
     const int j = i - 16, ks = j >> 3, dn = j & 7; return block_load<int32_t, 128>(vp + size_t((kb * 2 + ks) * 8 + dn) * 128);
   }
-  void operator()(id<1> id) const SYCL_ESIMD_KERNEL {
+  void operator()(nd_item<1> nit) const SYCL_ESIMD_KERNEL { const id<1> id(nit.get_global_id(0));
     const int NQT = L / (8 * G); const int h = int(id[0]) / NQT; const int qt = int(id[0]) % NQT;
     const int32_t *qp = Qp + (size_t(h) * (L / 8) + size_t(qt) * G) * 8 * 64;
     const int32_t *kp = Kp + size_t(h) * (L / 32) * 2 * 8 * 128;
@@ -214,7 +217,7 @@ struct FAQ {
   inline simd<int32_t, 128> ld(const int32_t *kp, const int32_t *vp, int kb, int i) const {   // kb: 16-key block, i in [0,16): 8 K tiles then 8 V tiles
     return block_load<int32_t, 128>((i < 8 ? kp : vp) + size_t(kb * 8 + (i & 7)) * 128);
   }
-  void operator()(id<1> id) const SYCL_ESIMD_KERNEL {
+  void operator()(nd_item<1> nit) const SYCL_ESIMD_KERNEL { const id<1> id(nit.get_global_id(0));
     const int NQT = L / (8 * G); const int h = int(id[0]) / NQT; const int qt = int(id[0]) % NQT;
     const int32_t *qp = Qp + (size_t(h) * (L / 8) + size_t(qt) * G) * 8 * 64;
     const int32_t *kp = Kp + size_t(h) * (L / 16) * 8 * 128;
@@ -290,7 +293,7 @@ struct FAI {
   inline simd<int32_t, 128> ld(const int32_t *kp, const int32_t *vp, int kb, int i) const {   // i in [0,12): 4 int8 K tiles then 8 bf16 V tiles
     return i < 4 ? block_load<int32_t, 128>(kp + size_t(kb * 4 + i) * 128) : block_load<int32_t, 128>(vp + size_t(kb * 8 + (i - 4)) * 128);
   }
-  void operator()(id<1> id) const SYCL_ESIMD_KERNEL {
+  void operator()(nd_item<1> nit) const SYCL_ESIMD_KERNEL { const id<1> id(nit.get_global_id(0));
     const int NQT = L / (8 * G); const int h = int(id[0]) / NQT; const int qt = int(id[0]) % NQT;
     const int32_t *qp = Q8p + (size_t(h) * (L / 8) + size_t(qt) * G) * 4 * 64;
     const int32_t *kp = K8p + size_t(h) * (L / 16) * 4 * 128;
@@ -386,7 +389,7 @@ struct FAJ {
   inline simd<int32_t, 128> ld(const int32_t *kp, const int32_t *vp, int kb, int i) const {   // i in [0,16): 8 K tiles (t*4+s), 8 V tiles (dn)
     return i < 8 ? block_load<int32_t, 128>(kp + size_t(kb * 8 + i) * 128) : block_load<int32_t, 128>(vp + size_t(kb * 8 + (i - 8)) * 128);
   }
-  void operator()(id<1> id) const SYCL_ESIMD_KERNEL {
+  void operator()(nd_item<1> nit) const SYCL_ESIMD_KERNEL { const id<1> id(nit.get_global_id(0));
     const int NQT = L / (8 * G); const int h = int(id[0]) / NQT; const int qt = int(id[0]) % NQT;
     const int32_t *qp = Q8p + (size_t(h) * (L / 8) + size_t(qt) * G) * 4 * 64;
     const int32_t *kp = K8p + size_t(h) * (L / 32) * 8 * 128;
@@ -543,31 +546,31 @@ int main(int argc, char **argv) {
 #define PP
 #endif
       if (getenv("J8")) {
-#define FJ(GG,NN) if (G == GG && NBv == NN) { cgh.parallel_for(range<1>(threads), PP FAJ<GG, NN>{dQ8, dK8, dV8, dsq, dsk, dsv, dO, L, 0}); } else
+#define FJ(GG,NN) if (G == GG && NBv == NN) { cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAJ<GG, NN>{dQ8, dK8, dV8, dsq, dsk, dsv, dO, L, 0}); } else
         FJ(1,2) FJ(1,4) FJ(2,2) FJ(2,4) FJ(2,8)
-        cgh.parallel_for(range<1>(threads), PP FAJ<1, 8>{dQ8, dK8, dV8, dsq, dsk, dsv, dO, L, 0});
+        cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAJ<1, 8>{dQ8, dK8, dV8, dsq, dsk, dsv, dO, L, 0});
       } else if (getenv("I8")) {
-#define FI(GG,NN) if (G == GG && NBv == NN) { cgh.parallel_for(range<1>(threads), PP FAI<GG, NN>{dQ8, dK8, dV, dsq, dsk, dO, L}); } else
+#define FI(GG,NN) if (G == GG && NBv == NN) { cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAI<GG, NN>{dQ8, dK8, dV, dsq, dsk, dO, L}); } else
         FI(1,2) FI(1,3) FI(1,4) FI(1,6) FI(2,2) FI(2,3) FI(2,4) FI(2,6) FI(4,2) FI(4,3)
-        cgh.parallel_for(range<1>(threads), PP FAI<1, 2>{dQ8, dK8, dV, dsq, dsk, dO, L});
+        cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAI<1, 2>{dQ8, dK8, dV, dsq, dsk, dO, L});
       } else if (getenv("Q16")) {
-        if (G == 1 && NBv == 8) cgh.parallel_for(range<1>(threads), PP FAQ<1, 8>{dQ, dK, dV, dO, L, c, 0});
-        else if (G == 2 && NBv == 2) cgh.parallel_for(range<1>(threads), PP FAQ<2, 2>{dQ, dK, dV, dO, L, c, 0});
-        else if (G == 2 && NBv == 4) cgh.parallel_for(range<1>(threads), PP FAQ<2, 4>{dQ, dK, dV, dO, L, c, 0});
-        else if (G == 2 && NBv == 8) cgh.parallel_for(range<1>(threads), PP FAQ<2, 8>{dQ, dK, dV, dO, L, c, 0});
-        else cgh.parallel_for(range<1>(threads), PP FAQ<4, 2>{dQ, dK, dV, dO, L, c, 0});
-      } else if (NBv == 2 && G == 1) cgh.parallel_for(range<1>(threads), PP FAP<1, 2>{dQ, dK, dV, dO, L, c, 0});
-      else if (NBv == 3 && G == 1) cgh.parallel_for(range<1>(threads), PP FAP<1, 3>{dQ, dK, dV, dO, L, c, 0});
-      else if (NBv == 4 && G == 1) cgh.parallel_for(range<1>(threads), PP FAP<1, 4>{dQ, dK, dV, dO, L, c, 0});
-      else if (NBv == 6 && G == 1) cgh.parallel_for(range<1>(threads), PP FAP<1, 6>{dQ, dK, dV, dO, L, c, 0});
-      else if (NBv == 8 && G == 1) cgh.parallel_for(range<1>(threads), PP FAP<1, 8>{dQ, dK, dV, dO, L, c, 0});
-      else if (NBv == 4 && G == 2) cgh.parallel_for(range<1>(threads), PP FAP<2, 4>{dQ, dK, dV, dO, L, c, 0});
-      else if (NBv == 8 && G == 2) cgh.parallel_for(range<1>(threads), PP FAP<2, 8>{dQ, dK, dV, dO, L, c, 0});
-      else if (NBv == 2 && G == 2) cgh.parallel_for(range<1>(threads), PP FAP<2, 2>{dQ, dK, dV, dO, L, c, 0});
-      else if (NBv == 3 && G == 2) cgh.parallel_for(range<1>(threads), PP FAP<2, 3>{dQ, dK, dV, dO, L, c, 0});
-      else if (G == 1) cgh.parallel_for(range<1>(threads), PP FA<1>{dQ, dK, dV, dO, L, c});
-      else if (G == 2) cgh.parallel_for(range<1>(threads), PP FA<2>{dQ, dK, dV, dO, L, c});
-      else cgh.parallel_for(range<1>(threads), PP FA<4>{dQ, dK, dV, dO, L, c});
+        if (G == 1 && NBv == 8) cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAQ<1, 8>{dQ, dK, dV, dO, L, c, 0});
+        else if (G == 2 && NBv == 2) cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAQ<2, 2>{dQ, dK, dV, dO, L, c, 0});
+        else if (G == 2 && NBv == 4) cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAQ<2, 4>{dQ, dK, dV, dO, L, c, 0});
+        else if (G == 2 && NBv == 8) cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAQ<2, 8>{dQ, dK, dV, dO, L, c, 0});
+        else cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAQ<4, 2>{dQ, dK, dV, dO, L, c, 0});
+      } else if (NBv == 2 && G == 1) cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAP<1, 2>{dQ, dK, dV, dO, L, c, 0});
+      else if (NBv == 3 && G == 1) cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAP<1, 3>{dQ, dK, dV, dO, L, c, 0});
+      else if (NBv == 4 && G == 1) cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAP<1, 4>{dQ, dK, dV, dO, L, c, 0});
+      else if (NBv == 6 && G == 1) cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAP<1, 6>{dQ, dK, dV, dO, L, c, 0});
+      else if (NBv == 8 && G == 1) cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAP<1, 8>{dQ, dK, dV, dO, L, c, 0});
+      else if (NBv == 4 && G == 2) cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAP<2, 4>{dQ, dK, dV, dO, L, c, 0});
+      else if (NBv == 8 && G == 2) cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAP<2, 8>{dQ, dK, dV, dO, L, c, 0});
+      else if (NBv == 2 && G == 2) cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAP<2, 2>{dQ, dK, dV, dO, L, c, 0});
+      else if (NBv == 3 && G == 2) cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FAP<2, 3>{dQ, dK, dV, dO, L, c, 0});
+      else if (G == 1) cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FA<1>{dQ, dK, dV, dO, L, c});
+      else if (G == 2) cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FA<2>{dQ, dK, dV, dO, L, c});
+      else cgh.parallel_for(nd_range<1>(range<1>(threads), range<1>(LWG)), PP FA<4>{dQ, dK, dV, dO, L, c});
     });
   };
   launch().wait();
